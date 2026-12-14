@@ -1476,9 +1476,10 @@ let defaultQuota = 30;
 let absences = {};
 let selection = new Set();
 let lastClickedDate = null;
-let currentUser = null; // { username, displayName, state, theme, defaultQuota, isAdmin, teamId?, teamName? }
+let currentUser = null; // { username, displayName, state, theme, defaultQuota, isAdmin, teams: [{id, name}] }
 let currentView = 'personal'; // 'personal' or 'team'
 let teamData = null;
+let selectedTeamId = null;
 let currentTheme = document.documentElement.dataset.theme || getSystemTheme();
 
 // ============================================================
@@ -1570,7 +1571,7 @@ async function initApp() {
 
   // Show view tabs if user has a team
   const viewTabs = document.getElementById('viewTabs');
-  if (currentUser.teamId) {
+  if (currentUser.teams?.length) {
     viewTabs.style.display = 'flex';
   } else {
     viewTabs.style.display = 'none';
@@ -2353,9 +2354,17 @@ document.querySelectorAll('.view-tab').forEach(tab => {
   });
 });
 
+document.addEventListener('change', async (event) => {
+  if (event.target.id !== 'teamSelect') return;
+  selectedTeamId = Number(event.target.value);
+  await loadTeamCalendar();
+});
+
 async function loadTeamCalendar() {
   try {
-    teamData = await api('GET', '/api/team/calendar?year=' + currentYear);
+    const teams = currentUser.teams || [];
+    if (!teams.some(t => t.id === selectedTeamId)) selectedTeamId = teams[0]?.id;
+    teamData = await api('GET', '/api/team/calendar?year=' + currentYear + '&teamId=' + selectedTeamId);
     renderTeamCalendar();
   } catch (e) {
     // Fallback to personal view if team not found
@@ -2402,7 +2411,8 @@ function renderTeamCalendar() {
 
   // Show team name in a summary bar
   let html = '<div class="stats-bar" style="display:flex"><div class="stat-card"><div class="stat-label">Team</div><div class="stat-value" style="font-size:1.1rem">' +
-    esc(teamData.teamName) + '</div></div><div class="stat-card"><div class="stat-label">Mitglieder</div><div class="stat-value">' +
+    '<select id="teamSelect" aria-label="Team auswählen">' + (currentUser.teams || []).map(t =>
+      '<option value="' + t.id + '"' + (t.id === teamData.teamId ? ' selected' : '') + '>' + esc(t.name) + '</option>').join('') + '</select></div></div><div class="stat-card"><div class="stat-label">Mitglieder</div><div class="stat-value">' +
     members.length + '</div></div></div>';
 
   html += '<table class="team-table"><thead>';
@@ -2557,7 +2567,8 @@ function editTeamMembers(teamId) {
   let html = '<form onsubmit="return saveTeamMembers(event, ' + teamId + ')">';
   for (const u of allUsers) {
     const checked = memberIds.has(u.id) ? ' checked' : '';
-    const otherTeam = u.teamId && u.teamId !== teamId ? ' <span class="team-hint">(Team: ' + esc(u.teamName || '?') + ')</span>' : '';
+    const otherNames = (u.teams || []).filter(t => t.id !== teamId).map(t => t.name);
+    const otherTeam = otherNames.length ? ' <span class="team-hint">(Weitere Teams: ' + esc(otherNames.join(', ')) + ')</span>' : '';
     html += '<label><input type="checkbox" name="uid" value="' + u.id + '"' + checked + '>' +
       esc(u.displayName || u.username) + otherTeam + '</label>';
   }
@@ -2578,8 +2589,9 @@ async function saveTeamMembers(e, teamId) {
     await loadTeams();
     // Refresh current user info in case team membership changed
     currentUser = await api('GET', '/api/me');
+    if (currentView === 'team' && currentUser.teams?.length) await loadTeamCalendar();
     const viewTabs = document.getElementById('viewTabs');
-    if (currentUser.teamId) {
+    if (currentUser.teams?.length) {
       viewTabs.style.display = 'flex';
     } else {
       viewTabs.style.display = 'none';
@@ -2603,8 +2615,9 @@ async function deleteTeam(id, name) {
     await loadTeams();
     // Refresh current user info
     currentUser = await api('GET', '/api/me');
+    if (currentView === 'team' && currentUser.teams?.length) await loadTeamCalendar();
     const viewTabs = document.getElementById('viewTabs');
-    if (!currentUser.teamId) {
+    if (!currentUser.teams?.length) {
       viewTabs.style.display = 'none';
       if (currentView === 'team') {
         currentView = 'personal';

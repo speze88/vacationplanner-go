@@ -43,7 +43,7 @@ func initDB(path string) {
 	}
 
 	var err error
-	db, err = sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000")
+	db, err = sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on")
 	if err != nil {
 		log.Fatalf("Cannot open database: %v", err)
 	}
@@ -91,6 +91,30 @@ func initDB(path string) {
 	_, err = db.Exec("ALTER TABLE users ADD COLUMN team_id INTEGER REFERENCES teams(id) ON DELETE SET NULL")
 	if err != nil && !strings.Contains(err.Error(), "duplicate column") {
 		log.Printf("Note: ALTER TABLE users ADD COLUMN team_id: %v", err)
+	}
+
+	// Move legacy memberships once, clearing the old column in the same transaction.
+	tx, err := db.Begin()
+	if err != nil {
+		log.Fatalf("Membership migration: %v", err)
+	}
+	for _, query := range []string{
+		`CREATE TABLE IF NOT EXISTS team_members (
+			team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			PRIMARY KEY (team_id, user_id))`,
+		`CREATE INDEX IF NOT EXISTS team_members_user ON team_members(user_id)`,
+		`INSERT OR IGNORE INTO team_members (team_id, user_id)
+		 SELECT u.team_id, u.id FROM users u JOIN teams t ON t.id = u.team_id`,
+		`UPDATE users SET team_id = NULL WHERE team_id IS NOT NULL`,
+	} {
+		if _, err := tx.Exec(query); err != nil {
+			tx.Rollback()
+			log.Fatalf("Membership migration: %v", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		log.Fatalf("Membership migration: %v", err)
 	}
 
 	_, err = db.Exec("ALTER TABLE users ADD COLUMN theme TEXT")
@@ -294,11 +318,9 @@ func handleMe(w http.ResponseWriter, r *http.Request) {
 	var theme sql.NullString
 	var defaultQuota float64
 	var isAdmin bool
-	var teamID sql.NullInt64
-	var teamName sql.NullString
-	err := db.QueryRow(`SELECT u.display_name, u.state, u.theme, u.default_quota, u.is_admin, u.team_id, t.name
-		FROM users u LEFT JOIN teams t ON u.team_id = t.id WHERE u.id = ?`, s.UserID).
-		Scan(&displayName, &state, &theme, &defaultQuota, &isAdmin, &teamID, &teamName)
+	err := db.QueryRow(`SELECT display_name, state, theme, default_quota, is_admin
+		FROM users WHERE id = ?`, s.UserID).
+		Scan(&displayName, &state, &theme, &defaultQuota, &isAdmin)
 	if err != nil {
 		jsonError(w, 500, "Benutzerdaten nicht gefunden")
 		return
@@ -316,10 +338,12 @@ func handleMe(w http.ResponseWriter, r *http.Request) {
 	} else {
 		resp["theme"] = ""
 	}
-	if teamID.Valid {
-		resp["teamId"] = teamID.Int64
-		resp["teamName"] = teamName.String
+	teams, err := getUserTeams(s.UserID)
+	if err != nil {
+		jsonError(w, 500, "Datenbankfehler")
+		return
 	}
+	resp["teams"] = teams
 	jsonResponse(w, 200, resp)
 }
 
@@ -522,8 +546,8 @@ func handlePutSettings(w http.ResponseWriter, r *http.Request) {
 // ============================================================
 
 func handleAdminGetUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := db.Query(`SELECT u.id, u.username, u.display_name, u.state, u.default_quota, u.is_admin, u.created_at, u.team_id, t.name
-		FROM users u LEFT JOIN teams t ON u.team_id = t.id ORDER BY u.id`)
+	rows, err := db.Query(`SELECT u.id, u.username, u.display_name, u.state, u.default_quota, u.is_admin, u.created_at
+		FROM users u ORDER BY u.id`)
 	if err != nil {
 		jsonError(w, 500, "Datenbankfehler")
 		return
@@ -536,9 +560,7 @@ func handleAdminGetUsers(w http.ResponseWriter, r *http.Request) {
 		var username, displayName, state, createdAt string
 		var defaultQuota float64
 		var isAdmin bool
-		var teamID sql.NullInt64
-		var teamName sql.NullString
-		rows.Scan(&id, &username, &displayName, &state, &defaultQuota, &isAdmin, &createdAt, &teamID, &teamName)
+		rows.Scan(&id, &username, &displayName, &state, &defaultQuota, &isAdmin, &createdAt)
 		u := map[string]any{
 			"id":           id,
 			"username":     username,
@@ -548,10 +570,12 @@ func handleAdminGetUsers(w http.ResponseWriter, r *http.Request) {
 			"isAdmin":      isAdmin,
 			"createdAt":    createdAt,
 		}
-		if teamID.Valid {
-			u["teamId"] = teamID.Int64
-			u["teamName"] = teamName.String
+		teams, err := getUserTeams(id)
+		if err != nil {
+			jsonError(w, 500, "Datenbankfehler")
+			return
 		}
+		u["teams"] = teams
 		users = append(users, u)
 	}
 
@@ -690,7 +714,7 @@ func handleAdminGetTeams(w http.ResponseWriter, r *http.Request) {
 		rows.Scan(&id, &name, &createdAt)
 
 		// Fetch members for this team
-		memberRows, err := db.Query("SELECT id, username, display_name FROM users WHERE team_id = ? ORDER BY display_name", id)
+		memberRows, err := db.Query("SELECT u.id, u.username, u.display_name FROM users u JOIN team_members tm ON tm.user_id = u.id WHERE tm.team_id = ? ORDER BY u.display_name", id)
 		if err != nil {
 			continue
 		}
@@ -763,9 +787,10 @@ func handleAdminDeleteTeam(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Detach all members first
-	db.Exec("UPDATE users SET team_id = NULL WHERE team_id = ?", id)
-	db.Exec("DELETE FROM teams WHERE id = ?", id)
+	if _, err := db.Exec("DELETE FROM teams WHERE id = ?", id); err != nil {
+		jsonError(w, 500, "Datenbankfehler")
+		return
+	}
 
 	jsonResponse(w, 200, map[string]any{"ok": true})
 }
@@ -806,15 +831,30 @@ func handleAdminSetTeamMembers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Remove all current members from this team
-	tx.Exec("UPDATE users SET team_id = NULL WHERE team_id = ?", id)
-
-	// Assign new members
-	for _, uid := range req.UserIDs {
-		tx.Exec("UPDATE users SET team_id = ? WHERE id = ?", id, uid)
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM team_members WHERE team_id = ?", id); err != nil {
+		jsonError(w, 500, "Datenbankfehler")
+		return
 	}
-
-	tx.Commit()
+	for _, uid := range req.UserIDs {
+		var exists int
+		if err := tx.QueryRow("SELECT COUNT(*) FROM users WHERE id = ?", uid).Scan(&exists); err != nil {
+			jsonError(w, 500, "Datenbankfehler")
+			return
+		}
+		if exists == 0 {
+			jsonError(w, 400, "Benutzer nicht gefunden")
+			return
+		}
+		if _, err := tx.Exec("INSERT OR IGNORE INTO team_members (team_id, user_id) VALUES (?, ?)", id, uid); err != nil {
+			jsonError(w, 500, "Datenbankfehler")
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		jsonError(w, 500, "Datenbankfehler")
+		return
+	}
 	jsonResponse(w, 200, map[string]any{"ok": true})
 }
 
@@ -825,15 +865,34 @@ func handleAdminSetTeamMembers(w http.ResponseWriter, r *http.Request) {
 func handleGetTeamCalendar(w http.ResponseWriter, r *http.Request) {
 	s := getSession(r)
 
-	// Get the user's team_id
-	var teamID sql.NullInt64
-	var teamName string
-	err := db.QueryRow(`SELECT u.team_id, t.name FROM users u
-		LEFT JOIN teams t ON u.team_id = t.id WHERE u.id = ?`, s.UserID).
-		Scan(&teamID, &teamName)
-	if err != nil || !teamID.Valid {
+	teams, err := getUserTeams(s.UserID)
+	if err != nil {
+		jsonError(w, 500, "Datenbankfehler")
+		return
+	}
+	if len(teams) == 0 {
 		jsonError(w, 404, "Kein Team zugeordnet")
 		return
+	}
+	team := teams[0]
+	if value := r.URL.Query().Get("teamId"); value != "" {
+		id, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			jsonError(w, 400, "Ungültige Team-ID")
+			return
+		}
+		found := false
+		for _, candidate := range teams {
+			if candidate.ID == id {
+				team = candidate
+				found = true
+				break
+			}
+		}
+		if !found {
+			jsonError(w, 403, "Kein Zugriff auf dieses Team")
+			return
+		}
 	}
 
 	yearStr := r.URL.Query().Get("year")
@@ -844,7 +903,7 @@ func handleGetTeamCalendar(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get all team members
-	memberRows, err := db.Query("SELECT id, display_name, state FROM users WHERE team_id = ? ORDER BY display_name", teamID.Int64)
+	memberRows, err := db.Query("SELECT u.id, u.display_name, u.state FROM users u JOIN team_members tm ON tm.user_id = u.id WHERE tm.team_id = ? ORDER BY u.display_name", team.ID)
 	if err != nil {
 		jsonError(w, 500, "Datenbankfehler")
 		return
@@ -900,8 +959,8 @@ func handleGetTeamCalendar(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jsonResponse(w, 200, map[string]any{
-		"teamId":   teamID.Int64,
-		"teamName": teamName,
+		"teamId":   team.ID,
+		"teamName": team.Name,
 		"year":     year,
 		"members":  members,
 	})
@@ -1030,4 +1089,27 @@ func main() {
 
 	log.Printf("Urlaubsplaner listening on :%s", port)
 	log.Fatal(http.ListenAndServe(":"+port, mux))
+}
+
+// Team memberships are returned in a stable order for calendar selection.
+type Team struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+func getUserTeams(userID int64) ([]Team, error) {
+	rows, err := db.Query(`SELECT t.id, t.name FROM teams t JOIN team_members tm ON tm.team_id = t.id WHERE tm.user_id = ? ORDER BY t.id`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	teams := []Team{}
+	for rows.Next() {
+		var team Team
+		if err := rows.Scan(&team.ID, &team.Name); err != nil {
+			return nil, err
+		}
+		teams = append(teams, team)
+	}
+	return teams, rows.Err()
 }
